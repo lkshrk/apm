@@ -1,0 +1,705 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lkshrk <dev@harke.me>
+Date: Mon, 7 Dec 2026 01:10:46 +0100
+Subject: [PATCH 2/2] Keep local preferences on Codex connections APM owns
+
+A self-defined Codex connection that APM wrote keeps settings the user
+added to it (per-tool approvals, timeouts, extra env): they are ignored
+when comparing against the owned baseline and preserved on update.
+A foreign entry still has to match the declaration exactly.
+---
+ src/apm_cli/adapters/client/codex.py          |  95 ++++-
+ src/apm_cli/core/operations.py                |   3 +
+ src/apm_cli/core/safe_installer.py            |   5 +
+ src/apm_cli/install/mcp/ownership.py          |  47 ++-
+ src/apm_cli/integration/mcp_integrator.py     |   2 +
+ .../integration/mcp_integrator_install.py     |   3 +
+ .../install/test_architecture_invariants.py   |   2 +
+ .../test_codex_local_preferences_lifecycle.py | 326 ++++++++++++++++++
+ tests/unit/test_helpers.py                    |   1 +
+ 9 files changed, 474 insertions(+), 10 deletions(-)
+ create mode 100644 tests/unit/install/test_codex_local_preferences_lifecycle.py
+
+diff --git a/src/apm_cli/adapters/client/codex.py b/src/apm_cli/adapters/client/codex.py
+index 8bee1aa6a..c9fb9d231 100644
+--- a/src/apm_cli/adapters/client/codex.py
++++ b/src/apm_cli/adapters/client/codex.py
+@@ -252,16 +252,45 @@ class CodexClientAdapter(MCPClientAdapter):
+             self._write_config(config)
+         return migrated
+ 
++    # Native Codex tuning that APM does not render from a self-defined declaration.
++    # These are retained only when a verified declaration baseline omits them.
++    _LOCAL_SERVER_FIELDS = frozenset({"tools", "startup_timeout_sec", "tool_timeout_sec"})
++
++    def managed_server_config(self, native: dict, *, baseline: dict | None = None) -> dict:
++        """Return connection data, excluding undeclared local preferences when baselined.
++
++        Without *baseline* this is the exact native entry (registry behavior).
++        With a self-defined baseline, only ``tools``/timeouts and ``env`` keys that
++        the baseline did not declare are local; all other fields remain managed.
++        """
++        comparable = dict(native)
++        if baseline is None:
++            return comparable
++        for key in self._LOCAL_SERVER_FIELDS - set(baseline):
++            comparable.pop(key, None)
++        env = comparable.get("env")
++        if isinstance(env, dict):
++            if "env" in baseline:
++                declared = baseline["env"] if isinstance(baseline["env"], dict) else {}
++                comparable["env"] = {name: value for name, value in env.items() if name in declared}
++            else:
++                comparable.pop("env")
++        for key in ("args", "env"):
++            if key not in comparable and baseline.get(key) in ([], {}):
++                comparable[key] = baseline[key]
++        return comparable
++
+     def matches_managed_server_config(self, native: object, expected: dict) -> bool:
+         """Compare connection identity: the command Codex runs and what it passes.
+ 
+         Accepts the historical empty-ID spelling without accepting foreign
+         identity. Codex's ``enabled`` switch is the user's activation choice,
+         not part of the connection, and empty ``args`` or ``env`` equal absent.
++        Undeclared local preferences are ignored against a self-defined baseline.
+         """
+         if not isinstance(native, dict) or self.get_registry_id(native):
+             return False
+-        comparable = dict(native)
++        comparable = self.managed_server_config(native, baseline=expected)
+         if comparable.get("id") == "":
+             comparable.pop("id")
+         if isinstance(comparable.get("enabled"), bool):
+@@ -320,11 +349,33 @@ class CodexClientAdapter(MCPClientAdapter):
+             names.append(name)
+         return names
+ 
+-    def update_config(self, config_updates):
++    def matches_unmanaged_server_config(self, native: object, expected: dict) -> bool:
++        """Compare foreign entries by connection identity, without local preferences."""
++        if not isinstance(native, dict) or self.get_registry_id(native):
++            return False
++        comparable = dict(native)
++        if comparable.get("id") == "":
++            comparable.pop("id")
++        if isinstance(comparable.get("enabled"), bool):
++            comparable.pop("enabled")
++        return _connection_identity(comparable) == _connection_identity(expected)
++
++    def update_config(
++        self,
++        config_updates,
++        *,
++        managed_fields: set[str] | None = None,
++        managed_env_keys: set[str] | None = None,
++    ):
+         """Update the Codex CLI MCP configuration.
+ 
+         Args:
+             config_updates (dict): Configuration updates to apply.
++            managed_fields: Previously rendered top-level fields for a verified
++                self-defined entry; declared fields removed by this update are not retained.
++            managed_env_keys: Previously declared env keys for a verified self-defined
++                entry. Supplying it (even empty) enables preservation of undeclared
++                local preferences; registry updates leave it unset and replace entries.
+         """
+         if self._config_is_linked():
+             _warn_symlinked_mcp_config(Path(self.get_config_path()))
+@@ -339,8 +390,38 @@ class CodexClientAdapter(MCPClientAdapter):
+         elif isinstance(current_config["mcp_servers"], InlineTable):
+             current_config["mcp_servers"] = self._expand_inline_table(current_config["mcp_servers"])
+ 
++        updates = config_updates
++        if managed_env_keys is not None:
++            servers = current_config["mcp_servers"]
++            updates = {}
++            for name, config in config_updates.items():
++                previous = servers.get(name)
++                merged = dict(config)
++                if isinstance(previous, dict):
++                    for key in self._LOCAL_SERVER_FIELDS:
++                        if (
++                            key in previous
++                            and key not in config
++                            and key not in (managed_fields or ())
++                        ):
++                            merged[key] = previous[key]
++                    previous_env = previous.get("env")
++                    if isinstance(previous_env, dict):
++                        env = dict(config.get("env") or {})
++                        forwarded = set(config.get("env_vars") or ())
++                        for env_name, value in previous_env.items():
++                            if (
++                                env_name not in env
++                                and env_name not in managed_env_keys
++                                and env_name not in forwarded
++                            ):
++                                env[env_name] = value
++                        if env:
++                            merged["env"] = env
++                updates[name] = merged
++
+         # Apply updates to mcp_servers section
+-        current_config["mcp_servers"].update(config_updates)
++        current_config["mcp_servers"].update(updates)
+ 
+         self._write_config(current_config)
+         return True
+@@ -403,6 +484,8 @@ class CodexClientAdapter(MCPClientAdapter):
+         env_overrides=None,
+         server_info_cache=None,
+         runtime_vars=None,
++        managed_fields=None,
++        managed_env_keys=None,
+     ):
+         """Configure an MCP server in Codex CLI configuration.
+ 
+@@ -448,7 +531,11 @@ class CodexClientAdapter(MCPClientAdapter):
+             from apm_cli.install.mcp.ownership import mcp_native_hash
+ 
+             fingerprint = mcp_native_hash(self.managed_server_config(server_config))
+-            if not self.update_config({config_key: server_config}):
++            if not self.update_config(
++                {config_key: server_config},
++                managed_fields=managed_fields,
++                managed_env_keys=managed_env_keys,
++            ):
+                 return False
+             self.written_mcp_hashes[server_url] = fingerprint
+             # The integrator's install tree reports success once (#3994, #4089).
+diff --git a/src/apm_cli/core/operations.py b/src/apm_cli/core/operations.py
+index 7fb719e56..5de795f05 100644
+--- a/src/apm_cli/core/operations.py
++++ b/src/apm_cli/core/operations.py
+@@ -49,6 +49,7 @@ def install_package(
+     user_scope: bool = False,
+     replace_existing: bool = False,
+     managed_fields: set[str] | None = None,
++    managed_env_keys: set[str] | None = None,
+ ):
+     """Install an MCP package for a specific client type.
+ 
+@@ -90,12 +91,14 @@ def install_package(
+                 runtime_vars=shared_runtime_vars,
+                 replace_existing=replace_existing,
+                 managed_fields=managed_fields,
++                managed_env_keys=managed_env_keys,
+             )
+         else:
+             summary = safe_installer.install_servers(
+                 [package_name],
+                 replace_existing=replace_existing,
+                 managed_fields=managed_fields,
++                managed_env_keys=managed_env_keys,
+             )
+ 
+         return {
+diff --git a/src/apm_cli/core/safe_installer.py b/src/apm_cli/core/safe_installer.py
+index c6a071356..f2ab43ef1 100644
+--- a/src/apm_cli/core/safe_installer.py
++++ b/src/apm_cli/core/safe_installer.py
+@@ -81,6 +81,7 @@ class SafeMCPInstaller:
+         runtime_vars: dict[str, str] = None,  # noqa: RUF013
+         replace_existing: bool = False,
+         managed_fields: set[str] | None = None,
++        managed_env_keys: set[str] | None = None,
+     ) -> InstallationSummary:
+         """Install MCP servers with conflict detection.
+ 
+@@ -119,6 +120,10 @@ class SafeMCPInstaller:
+                     kwargs["server_name"] = server_ref
+                 if self.runtime == "claude" and replace_existing and managed_fields:
+                     kwargs["managed_fields"] = managed_fields
++                if self.runtime == "codex" and replace_existing and managed_env_keys is not None:
++                    kwargs["managed_env_keys"] = managed_env_keys
++                    if managed_fields:
++                        kwargs["managed_fields"] = managed_fields
+ 
+                 result = self.adapter.configure_mcp_server(server_ref, **kwargs)
+ 
+diff --git a/src/apm_cli/install/mcp/ownership.py b/src/apm_cli/install/mcp/ownership.py
+index fd5142418..01070fd9c 100644
+--- a/src/apm_cli/install/mcp/ownership.py
++++ b/src/apm_cli/install/mcp/ownership.py
+@@ -202,6 +202,7 @@ def compare_native_mcp_connection(
+     managed: bool,
+     existing_configs: Mapping[str, Any] | None = None,
+     managed_fields: set[str] | None = None,
++    managed_env_keys: set[str] | None = None,
+     native_hash: str | None = None,
+     registry_request: bool = False,
+     env_overrides: dict | None = None,
+@@ -258,6 +259,8 @@ def compare_native_mcp_connection(
+     comparison = native
+     matches_baseline = False
+     retired_shape = False
++    baseline_codex_local_fields: set[str] = set()
++    baseline_codex_env_keys: set[str] = set()
+     adoptable = (
+         not managed
+         and requested is not None
+@@ -334,6 +337,14 @@ def compare_native_mcp_connection(
+                         comparison = native
+                 if matches_baseline and managed_fields is not None:
+                     managed_fields.update(expected)
++                if client.target_name == "codex" and not registry_request:
++                    expected_env = expected.get("env")
++                    baseline_codex_local_fields = client._LOCAL_SERVER_FIELDS.intersection(expected)
++                    baseline_codex_env_keys = (
++                        set(expected_env) if isinstance(expected_env, dict) else set()
++                    )
++                    if matches_baseline and managed_env_keys is not None:
++                        managed_env_keys.update(baseline_codex_env_keys)
+             elif native_hash is not None and isinstance(native, dict):
+                 comparable = client.managed_server_config(native)
+                 matches_baseline = mcp_native_hash(comparable) == native_hash
+@@ -400,13 +411,37 @@ def compare_native_mcp_connection(
+         if matches_baseline and managed_fields is not None:
+             managed_fields.update(comparable)
+     if requested is not None:
++        if client.target_name == "codex" and not registry_request and isinstance(native, dict):
++            requested_env = requested.get("env")
++            native_env = native.get("env")
++            removed_local = any(
++                key in native and key not in requested for key in baseline_codex_local_fields
++            )
++            removed_env = isinstance(native_env, dict) and any(
++                env_key in native_env
++                and not (isinstance(requested_env, dict) and env_key in requested_env)
++                for env_key in baseline_codex_env_keys
++            )
++            if removed_local or removed_env:
++                # Projection would treat previously owned preferences as local and
++                # skip the removal; route it to the writer only for a verified baseline.
++                return (
++                    NativeMcpConnectionState.UPDATE_MANAGED
++                    if matches_baseline
++                    else NativeMcpConnectionState.CONFLICT
++                )
+         requested_native = comparison if matches_baseline else native
+-        matches_request = (
+-            isinstance(requested_native, dict)
+-            and client.json_identical(client.managed_server_config(requested_native), requested)
+-            if registry_request
+-            else client.matches_managed_server_config(requested_native, requested)
+-        )
++        if client.target_name == "codex" and not registry_request and not matches_baseline:
++            # Local preferences are tolerated only against a verified owned baseline.
++            # A foreign entry must not silently satisfy a different declaration.
++            matches_request = client.matches_unmanaged_server_config(requested_native, requested)
++        else:
++            matches_request = (
++                isinstance(requested_native, dict)
++                and client.json_identical(client.managed_server_config(requested_native), requested)
++                if registry_request
++                else client.matches_managed_server_config(requested_native, requested)
++            )
+         if matches_request:
+             return (
+                 NativeMcpConnectionState.MATCHING_MANAGED
+diff --git a/src/apm_cli/integration/mcp_integrator.py b/src/apm_cli/integration/mcp_integrator.py
+index 9f9d1478c..f289281a3 100644
+--- a/src/apm_cli/integration/mcp_integrator.py
++++ b/src/apm_cli/integration/mcp_integrator.py
+@@ -1494,6 +1494,7 @@ class MCPIntegrator:
+         replace_existing: bool = False,
+         installed_servers: builtins.set[str] | None = None,
+         managed_fields: builtins.set[str] | None = None,
++        managed_env_keys: builtins.set[str] | None = None,
+         written_native_hashes: builtins.dict[str, str] | None = None,
+     ) -> bool:
+         """Install MCP dependencies for a specific runtime.
+@@ -1519,6 +1520,7 @@ class MCPIntegrator:
+                         user_scope=user_scope,
+                         replace_existing=replace_existing,
+                         managed_fields=managed_fields,
++                        managed_env_keys=managed_env_keys,
+                     )
+                     if result["failed"]:
+                         # Name the runtime: one dependency fails once per runtime (#4288).
+diff --git a/src/apm_cli/integration/mcp_integrator_install.py b/src/apm_cli/integration/mcp_integrator_install.py
+index ae12c33ae..b32bdd0e8 100644
+--- a/src/apm_cli/integration/mcp_integrator_install.py
++++ b/src/apm_cli/integration/mcp_integrator_install.py
+@@ -1360,6 +1360,7 @@ def _install_self_defined_deps(
+                 continue
+             installed_servers: set[str] = set()
+             managed_fields: set[str] = set()
++            managed_env_keys: set[str] | None = set() if rt == "codex" else None
+             written_hashes: dict[str, str] = {}
+             claim_shared_destination(
+                 managed_target_servers,
+@@ -1383,6 +1384,7 @@ def _install_self_defined_deps(
+                     managed=managed_target_servers is not None
+                     and dep.name in managed_target_servers.get(rt, set()),
+                     managed_fields=managed_fields,
++                    managed_env_keys=managed_env_keys,
+                     native_hash=(native_hashes or {}).get(rt, {}).get(dep.name),
+                     declaration_changed=is_update,
+                     stale_receipts=stale_receipts,
+@@ -1454,6 +1456,7 @@ def _install_self_defined_deps(
+                 replace_existing=replace_existing,
+                 installed_servers=installed_servers,
+                 managed_fields=managed_fields,
++                managed_env_keys=managed_env_keys,
+                 written_native_hashes=written_hashes,
+             ):
+                 successful_runtimes.append(rt)
+diff --git a/tests/unit/install/test_architecture_invariants.py b/tests/unit/install/test_architecture_invariants.py
+index be45aad93..0b81dda05 100644
+--- a/tests/unit/install/test_architecture_invariants.py
++++ b/tests/unit/install/test_architecture_invariants.py
+@@ -45,6 +45,8 @@ KNOWN_LARGE_MODULES = {
+     # R-5720 pins recorded user links before the first -g write (#5720).
+     "pipeline.py": 1027,
+     "manifest_reconcile.py": 1010,
++    # Codex local preferences compare against the owned baseline here.
++    "mcp/ownership.py": 1010,
+     # services.py grew past 1000 when exec-gate delegation helpers (main)
+     # and canvas integration helpers (canvas PR) merged concurrently.
+     # Further growth from target-reconcile warning helper extraction (#2362).
+diff --git a/tests/unit/install/test_codex_local_preferences_lifecycle.py b/tests/unit/install/test_codex_local_preferences_lifecycle.py
+new file mode 100644
+index 000000000..c56e45376
+--- /dev/null
++++ b/tests/unit/install/test_codex_local_preferences_lifecycle.py
+@@ -0,0 +1,326 @@
++"""Self-defined Codex preferences survive reconciliation without weakening ownership."""
++
++from pathlib import Path
++
++import pytest
++import tomlkit
++
++from apm_cli.core.null_logger import NullCommandLogger
++from apm_cli.core.safe_installer import SafeMCPInstaller
++from apm_cli.core.scope import InstallScope
++from apm_cli.factory import ClientFactory
++from apm_cli.install.errors import MCPNativeConflictError
++from apm_cli.install.mcp.ownership import (
++    NativeMcpConnectionState,
++    compare_native_mcp_connection,
++    mcp_native_hash,
++)
++from apm_cli.integration.mcp_integrator import MCPIntegrator
++from apm_cli.integration.mcp_integrator_install import _install_self_defined_deps
++from apm_cli.models.dependency.mcp import MCPDependency
++
++
++def dependency(**overrides):
++    return MCPDependency.from_dict(
++        {
++            "name": "managed",
++            "registry": False,
++            "transport": "stdio",
++            "command": "fixture-server",
++            **overrides,
++        }
++    )
++
++
++def install(dep, root, claims, *, stored=None, hashes=None):
++    return _install_self_defined_deps(
++        [dep],
++        ["codex"],
++        stored or {},
++        set(),
++        set(),
++        root,
++        False,
++        False,
++        None,
++        NullCommandLogger(),
++        claims,
++        True,
++        hashes,
++    )
++
++
++def seed(root, dep, **local):
++    client = ClientFactory.create_client("codex", project_root=root)
++    native = client.render_server_config(MCPIntegrator._build_self_defined_info(dep))
++    native.update(local)
++    path = Path(client.get_config_path())
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(
++        '# Keep this project setting\nmodel = "local-model"\n'
++        + tomlkit.dumps(
++            {"mcp_servers": {dep.name: native, "personal": {"command": "personal-server"}}}
++        ),
++        encoding="utf-8",
++    )
++    return client, path
++
++
++def entry(path):
++    return tomlkit.parse(path.read_text(encoding="utf-8"))["mcp_servers"]["managed"]
++
++
++def test_install_repeat_update_and_cleanup_preserve_local_preferences(tmp_path):
++    old = dependency(env={"DECLARED": "old"})
++    claims, hashes = {}, {}
++    assert install(old, tmp_path, claims, hashes=hashes) == 1
++    assert claims == {"codex": {old.name}}
++    _, path = seed(
++        tmp_path,
++        old,
++        tools=["read"],
++        startup_timeout_sec=45,
++        tool_timeout_sec=90,
++        env={"DECLARED": "old", "LOCAL": "keep"},
++    )
++    before = path.read_bytes()
++    stored = {old.name: old.to_dict()}
++    assert install(old, tmp_path, claims, stored=stored, hashes=hashes) == 0
++    assert path.read_bytes() == before
++
++    new = dependency(command="new-server", args=["--new"], env={"DECLARED": "new"})
++    assert install(new, tmp_path, claims, stored=stored, hashes=hashes) == 1
++    assert dict(entry(path)) == {
++        "command": "new-server",
++        "args": ["--new"],
++        "env": {"DECLARED": "new", "LOCAL": "keep"},
++        "tools": ["read"],
++        "startup_timeout_sec": 45,
++        "tool_timeout_sec": 90,
++    }
++    assert hashes["codex"][old.name].startswith("sha256:")
++    before = path.read_bytes()
++    assert install(new, tmp_path, claims, stored={new.name: new.to_dict()}, hashes=hashes) == 0
++    assert path.read_bytes() == before
++
++    MCPIntegrator.remove_stale(
++        {new.name},
++        runtime="codex",
++        project_root=tmp_path,
++        scope=InstallScope.PROJECT,
++        stored_configs={new.name: new.to_dict()},
++        fail_on_write_error=True,
++    )
++    document = tomlkit.parse(path.read_text(encoding="utf-8"))
++    assert document["mcp_servers"] == {"personal": {"command": "personal-server"}}
++    assert document["model"] == "local-model"
++    assert "# Keep this project setting" in path.read_text(encoding="utf-8")
++
++
++@pytest.mark.parametrize("remove", [False, True])
++def test_declared_env_and_timeout_update_or_removal_reaches_writer(tmp_path, remove):
++    old = dependency(env={"OWNED": "old"}, startup_timeout_sec=20)
++    _, path = seed(tmp_path, old, env={"OWNED": "old", "LOCAL": "keep"}, tool_timeout_sec=60)
++    new = dependency() if remove else dependency(env={"OWNED": "new"}, startup_timeout_sec=30)
++    claims = {"codex": {old.name}}
++    assert install(new, tmp_path, claims, stored={old.name: old.to_dict()}) == 1
++    native = entry(path)
++    assert native["tool_timeout_sec"] == 60
++    if remove:
++        assert "startup_timeout_sec" not in native
++        assert native["env"] == {"LOCAL": "keep"}
++    else:
++        assert native["startup_timeout_sec"] == 30
++        assert native["env"] == {"OWNED": "new", "LOCAL": "keep"}
++    before = path.read_bytes()
++    assert install(new, tmp_path, claims, stored={new.name: new.to_dict()}) == 0
++    assert path.read_bytes() == before
++
++
++@pytest.mark.parametrize("owned", [{"env": {"OWNED": "old"}}, {"startup_timeout_sec": 20}])
++def test_each_owned_preference_removal_is_not_mistaken_for_local_customization(tmp_path, owned):
++    old = dependency(**owned)
++    client, path = seed(tmp_path, old)
++    fields, env_keys = set(), set()
++    assert (
++        compare_native_mcp_connection(
++            client,
++            old.name,
++            requested_info=MCPIntegrator._build_self_defined_info(dependency()),
++            stored_config=old.to_dict(),
++            managed=True,
++            managed_fields=fields,
++            managed_env_keys=env_keys,
++        )
++        is NativeMcpConnectionState.UPDATE_MANAGED
++    )
++    assert env_keys == ({"OWNED"} if "env" in owned else set())
++    assert set(owned) <= fields
++    assert (
++        install(dependency(), tmp_path, {"codex": {old.name}}, stored={old.name: old.to_dict()})
++        == 1
++    )
++    assert "startup_timeout_sec" not in entry(path)
++    assert not entry(path).get("env")
++
++
++@pytest.mark.parametrize(
++    "local",
++    [
++        {"unknown_setting": True},
++        {"command": "edited-command"},
++        {"args": ["edited-arg"]},
++        {"env": {"OWNED": "edited-value", "LOCAL": "keep"}},
++        {"startup_timeout_sec": 99},
++    ],
++)
++def test_native_connection_edits_conflict_without_rewriting_or_claiming(tmp_path, local):
++    old = dependency(env={"OWNED": "old"}, startup_timeout_sec=20)
++    _, path = seed(tmp_path, old, **local)
++    before = path.read_bytes()
++    claims = {"codex": {old.name}}
++    with pytest.raises(MCPNativeConflictError):
++        install(dependency(), tmp_path, claims, stored={old.name: old.to_dict()})
++    assert path.read_bytes() == before
++    assert not claims.get("codex")
++
++
++@pytest.mark.parametrize("managed", [False, True])
++def test_unverified_baseline_does_not_authorize_env_removal(tmp_path, managed):
++    old = dependency(env={"OWNED": "old"})
++    client, path = seed(tmp_path, old, env={"OWNED": "edited", "LOCAL": "keep"})
++    before = path.read_bytes()
++    fields, env_keys = set(), set()
++    state = compare_native_mcp_connection(
++        client,
++        old.name,
++        requested_info=MCPIntegrator._build_self_defined_info(dependency()),
++        stored_config=old.to_dict(),
++        managed=managed,
++        managed_fields=fields,
++        managed_env_keys=env_keys,
++    )
++    assert state is NativeMcpConnectionState.CONFLICT
++    assert fields == env_keys == set()
++    assert path.read_bytes() == before
++
++
++def test_matching_foreign_codex_is_never_auto_adopted(tmp_path):
++    dep = dependency()
++    _, path = seed(tmp_path, dep)
++    before = path.read_bytes()
++    claims, hashes = {}, {}
++    assert install(dep, tmp_path, claims, hashes=hashes) == 0
++    assert not claims.get("codex")
++    assert not hashes.get("codex")
++    assert path.read_bytes() == before
++
++
++@pytest.mark.parametrize(
++    "local",
++    [
++        {"env": {"PATH": "/unmanaged/bin"}},
++        {"env": {"LD_PRELOAD": "/unmanaged/library.so"}},
++        {"tools": ["read"]},
++        {"startup_timeout_sec": 60},
++        {"tool_timeout_sec": 90},
++    ],
++)
++def test_foreign_codex_preferences_conflict_without_writing_or_claiming(tmp_path, local):
++    dep = dependency()
++    client, path = seed(tmp_path, dep, **local)
++    before = path.read_bytes()
++    assert (
++        compare_native_mcp_connection(
++            client,
++            dep.name,
++            requested_info=MCPIntegrator._build_self_defined_info(dep),
++            stored_config=None,
++            managed=False,
++        )
++        is NativeMcpConnectionState.CONFLICT
++    )
++    claims, hashes = {}, {}
++    with pytest.raises(MCPNativeConflictError):
++        install(dep, tmp_path, claims, hashes=hashes)
++    assert not claims.get("codex")
++    assert not hashes.get("codex")
++    assert path.read_bytes() == before
++
++
++@pytest.mark.parametrize("stored", [None, {"command": "different-baseline"}])
++def test_claim_without_verified_baseline_does_not_allow_local_preferences(tmp_path, stored):
++    dep = dependency()
++    client, path = seed(tmp_path, dep, env={"PATH": "/unmanaged/bin"})
++    before = path.read_bytes()
++    stored_config = dependency(**stored).to_dict() if stored is not None else None
++    assert (
++        compare_native_mcp_connection(
++            client,
++            dep.name,
++            requested_info=MCPIntegrator._build_self_defined_info(dep),
++            stored_config=stored_config,
++            managed=True,
++        )
++        is NativeMcpConnectionState.CONFLICT
++    )
++    assert path.read_bytes() == before
++
++
++def test_exact_foreign_codex_match_still_accepts_legacy_empty_id(tmp_path):
++    dep = dependency()
++    client, path = seed(tmp_path, dep, id="")
++    before = path.read_bytes()
++    assert (
++        compare_native_mcp_connection(
++            client,
++            dep.name,
++            requested_info=MCPIntegrator._build_self_defined_info(dep),
++            stored_config=None,
++            managed=False,
++        )
++        is NativeMcpConnectionState.MATCHING_FOREIGN
++    )
++    assert path.read_bytes() == before
++
++
++def test_registry_comparison_and_write_keep_full_native_semantics(tmp_path):
++    dep = MCPDependency.from_dict({"name": "managed"})
++    info = {
++        "name": dep.name,
++        "packages": [{"name": "fixture-package", "registry_name": "npm"}],
++    }
++    installer = SafeMCPInstaller("codex", project_root=tmp_path)
++    summary = installer.install_servers([dep.name], server_info_cache={dep.name: info})
++    assert summary.installed == [dep.name]
++    path = Path(installer.adapter.get_config_path())
++    native = entry(path)
++    assert summary.native_hashes[dep.name] == mcp_native_hash(dict(native))
++    document = tomlkit.parse(path.read_text(encoding="utf-8"))
++    document["mcp_servers"][dep.name]["tool_timeout_sec"] = 60
++    document["mcp_servers"][dep.name]["env"] = {"LOCAL": "keep"}
++    path.write_text(tomlkit.dumps(document), encoding="utf-8")
++    before = path.read_bytes()
++    env_keys = set()
++    assert (
++        compare_native_mcp_connection(
++            installer.adapter,
++            dep.name,
++            requested_info=info,
++            stored_config=dep.to_dict(),
++            managed=True,
++            native_hash=summary.native_hashes[dep.name],
++            registry_request=True,
++            managed_env_keys=env_keys,
++        )
++        is NativeMcpConnectionState.CONFLICT
++    )
++    assert env_keys == set()
++    assert path.read_bytes() == before
++    # A registry replacement uses the original strict writer, not preference merging.
++    summary = installer.install_servers(
++        [dep.name], server_info_cache={dep.name: info}, replace_existing=True
++    )
++    assert summary.installed == [dep.name]
++    assert dict(entry(path)) == installer.adapter.render_server_config(info)
++    assert summary.native_hashes[dep.name] == mcp_native_hash(dict(entry(path)))
+diff --git a/tests/unit/test_helpers.py b/tests/unit/test_helpers.py
+index f25418390..01c00b312 100644
+--- a/tests/unit/test_helpers.py
++++ b/tests/unit/test_helpers.py
+@@ -198,6 +198,7 @@ class TestCoreOperations:
+             ["my-server"],
+             replace_existing=False,
+             managed_fields=None,
++            managed_env_keys=None,
+         )
+ 
+     def test_install_package_exception_returns_false(self, monkeypatch):
