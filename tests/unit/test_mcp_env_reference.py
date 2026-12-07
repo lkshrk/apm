@@ -39,5 +39,5 @@ def test_every_mcp_target_has_an_explicit_row_per_scope() -> None:
     assert env_reference("gemini", False).kind is EnvKind.INTERPOLATE
     assert env_reference("codex", True).kind is EnvKind.FORWARD_BY_NAME
     assert env_reference("windsurf", True).kind is EnvKind.RESOLVES_AT_INSTALL
-    assert env_reference("claude", True).kind is EnvKind.RESOLVES_AT_INSTALL
+    assert env_reference("claude", True).kind is EnvKind.INTERPOLATE
     assert env_reference("unknown-harness", False).kind is EnvKind.RESOLVES_AT_INSTALL

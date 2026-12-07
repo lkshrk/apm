@@ -32,7 +32,7 @@ pytestmark = [
 GOLDENS = Path(__file__).parents[1] / "fixtures" / "mcp_env_reference_goldens"
 HOST_VALUE = "host-env-sentinel-golden"
 # Harnesses whose written output this change alters (documented in #5777).
-CHANGED = ("gemini", "codex")
+CHANGED = ("gemini", "codex", "claude-user")
 
 _DEP_YML = """name: depmcp
 version: 1.0.0
@@ -98,6 +98,8 @@ def _harness_of(relative: str) -> str:
         return "gemini"
     if relative.endswith(".codex/config.toml"):
         return "codex"
+    if relative == "HOME/.claude.json":
+        return "claude-user"
     return "other"
 
 
