@@ -8,11 +8,13 @@ named in the `Makefile`, applies `patches/`, runs upstream's unit tests, builds 
 
 | Patch | What it does |
 |---|---|
-| 0001 | omp as an APM target: native MCP ownership, extensions and portable hooks; Codex local preferences and entry matching; `apm approve` grants for native extensions; `apm outdated --json` |
-| 0002 | At user scope (`apm install -g`), MCP secrets stay environment references: Claude writes `${VAR}`, Codex `env_vars` / `env_http_headers` / `bearer_token_env_var`; nothing is looked up or prompted, adapters that would resolve a reference refuse the server, and only runtimes that wrote a server report it as configured |
+| 0001 | At user scope (`apm install -g`), Claude keeps MCP secrets as `${VAR}` references in `~/.claude.json`; upstream writes the value there |
+| 0002 | A Codex connection APM owns keeps the settings the user added to it (per-tool approvals, timeouts, extra env); upstream reports a conflict and fails the install |
+
+Upstream covers the rest since 0.39.4: Codex and OpenCode references, and per-server MCP targets.
 
 `tests/secret-references.sh` checks 0002 against the built wheel: with fake values in the
-environment, no value may land in `~/.claude.json` or `~/.codex/config.toml`. Upstream fails it.
+environment, no value may land in `~/.claude.json` or `~/.codex/config.toml`. Upstream fails it for Claude.
 
 ## Releases
 
