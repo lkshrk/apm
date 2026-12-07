@@ -45,6 +45,8 @@ KNOWN_LARGE_MODULES = {
     # R-5720 pins recorded user links before the first -g write (#5720).
     "pipeline.py": 1027,
     "manifest_reconcile.py": 1010,
+    # Codex local preferences compare against the owned baseline here.
+    "mcp/ownership.py": 1010,
     # services.py grew past 1000 when exec-gate delegation helpers (main)
     # and canvas integration helpers (canvas PR) merged concurrently.
     # Further growth from target-reconcile warning helper extraction (#2362).
