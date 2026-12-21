@@ -8,13 +8,13 @@ named in the `Makefile`, applies `patches/`, runs upstream's unit tests, builds 
 
 | Patch | What it does |
 |---|---|
-| 0001 | At user scope (`apm install -g`), Claude keeps MCP secrets as `${VAR}` references in `~/.claude.json`; upstream writes the value there |
-| 0002 | A Codex connection APM owns keeps the settings the user added to it (per-tool approvals, timeouts, extra env); upstream reports a conflict and fails the install |
+| 0001 | A Codex connection APM owns keeps the settings the user added to it (per-tool approvals, timeouts, extra env) and still receives manifest changes; upstream reports a conflict, leaves the entry stale and fails the install |
 
-Upstream covers the rest since 0.39.4: Codex and OpenCode references, and per-server MCP targets.
+Upstream covers the rest: Claude user-scope `${VAR}` references (since 0.40.0), Codex and OpenCode
+references, and per-server MCP targets.
 
-`tests/secret-references.sh` checks 0002 against the built wheel: with fake values in the
-environment, no value may land in `~/.claude.json` or `~/.codex/config.toml`. Upstream fails it for Claude.
+`tests/secret-references.sh` checks the built wheel: with fake values in the environment, no value may
+land in `~/.claude.json` or `~/.codex/config.toml`. Upstream passes it since 0.40.0; it stays as a guard.
 
 ## Releases
 

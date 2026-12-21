@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: lkshrk <dev@harke.me>
 Date: Mon, 7 Dec 2026 01:10:46 +0100
-Subject: [PATCH 2/2] Keep local preferences on Codex connections APM owns
+Subject: [PATCH] Keep local preferences on Codex connections APM owns
 
 A self-defined Codex connection that APM wrote keeps settings the user
 added to it (per-tool approvals, timeouts, extra env): they are ignored
@@ -21,10 +21,10 @@ A foreign entry still has to match the declaration exactly.
  create mode 100644 tests/unit/install/test_codex_local_preferences_lifecycle.py
 
 diff --git a/src/apm_cli/adapters/client/codex.py b/src/apm_cli/adapters/client/codex.py
-index 8bee1aa6a..c9fb9d231 100644
+index 2adc8d3dfc..910edbfd5e 100644
 --- a/src/apm_cli/adapters/client/codex.py
 +++ b/src/apm_cli/adapters/client/codex.py
-@@ -252,16 +252,45 @@ class CodexClientAdapter(MCPClientAdapter):
+@@ -267,16 +267,45 @@ class CodexClientAdapter(MCPClientAdapter):
              self._write_config(config)
          return migrated
  
@@ -71,7 +71,7 @@ index 8bee1aa6a..c9fb9d231 100644
          if comparable.get("id") == "":
              comparable.pop("id")
          if isinstance(comparable.get("enabled"), bool):
-@@ -320,11 +349,33 @@ class CodexClientAdapter(MCPClientAdapter):
+@@ -335,11 +364,33 @@ class CodexClientAdapter(MCPClientAdapter):
              names.append(name)
          return names
  
@@ -106,7 +106,7 @@ index 8bee1aa6a..c9fb9d231 100644
          """
          if self._config_is_linked():
              _warn_symlinked_mcp_config(Path(self.get_config_path()))
-@@ -339,8 +390,38 @@ class CodexClientAdapter(MCPClientAdapter):
+@@ -354,8 +405,38 @@ class CodexClientAdapter(MCPClientAdapter):
          elif isinstance(current_config["mcp_servers"], InlineTable):
              current_config["mcp_servers"] = self._expand_inline_table(current_config["mcp_servers"])
  
@@ -146,7 +146,7 @@ index 8bee1aa6a..c9fb9d231 100644
  
          self._write_config(current_config)
          return True
-@@ -403,6 +484,8 @@ class CodexClientAdapter(MCPClientAdapter):
+@@ -418,6 +499,8 @@ class CodexClientAdapter(MCPClientAdapter):
          env_overrides=None,
          server_info_cache=None,
          runtime_vars=None,
@@ -155,10 +155,10 @@ index 8bee1aa6a..c9fb9d231 100644
      ):
          """Configure an MCP server in Codex CLI configuration.
  
-@@ -448,7 +531,11 @@ class CodexClientAdapter(MCPClientAdapter):
-             from apm_cli.install.mcp.ownership import mcp_native_hash
+@@ -461,7 +544,11 @@ class CodexClientAdapter(MCPClientAdapter):
  
-             fingerprint = mcp_native_hash(self.managed_server_config(server_config))
+             # Update configuration using the chosen key
+             fingerprint = self.managed_fingerprint(server_config)
 -            if not self.update_config({config_key: server_config}):
 +            if not self.update_config(
 +                {config_key: server_config},
@@ -169,7 +169,7 @@ index 8bee1aa6a..c9fb9d231 100644
              self.written_mcp_hashes[server_url] = fingerprint
              # The integrator's install tree reports success once (#3994, #4089).
 diff --git a/src/apm_cli/core/operations.py b/src/apm_cli/core/operations.py
-index 7fb719e56..5de795f05 100644
+index 7fb719e568..5de795f050 100644
 --- a/src/apm_cli/core/operations.py
 +++ b/src/apm_cli/core/operations.py
 @@ -49,6 +49,7 @@ def install_package(
@@ -196,7 +196,7 @@ index 7fb719e56..5de795f05 100644
  
          return {
 diff --git a/src/apm_cli/core/safe_installer.py b/src/apm_cli/core/safe_installer.py
-index c6a071356..f2ab43ef1 100644
+index c6a0713560..f2ab43ef17 100644
 --- a/src/apm_cli/core/safe_installer.py
 +++ b/src/apm_cli/core/safe_installer.py
 @@ -81,6 +81,7 @@ class SafeMCPInstaller:
@@ -219,10 +219,10 @@ index c6a071356..f2ab43ef1 100644
                  result = self.adapter.configure_mcp_server(server_ref, **kwargs)
  
 diff --git a/src/apm_cli/install/mcp/ownership.py b/src/apm_cli/install/mcp/ownership.py
-index fd5142418..01070fd9c 100644
+index 203abfe129..e31e48cb09 100644
 --- a/src/apm_cli/install/mcp/ownership.py
 +++ b/src/apm_cli/install/mcp/ownership.py
-@@ -202,6 +202,7 @@ def compare_native_mcp_connection(
+@@ -216,6 +216,7 @@ def compare_native_mcp_connection(
      managed: bool,
      existing_configs: Mapping[str, Any] | None = None,
      managed_fields: set[str] | None = None,
@@ -230,7 +230,7 @@ index fd5142418..01070fd9c 100644
      native_hash: str | None = None,
      registry_request: bool = False,
      env_overrides: dict | None = None,
-@@ -258,6 +259,8 @@ def compare_native_mcp_connection(
+@@ -274,6 +275,8 @@ def compare_native_mcp_connection(
      comparison = native
      matches_baseline = False
      retired_shape = False
@@ -239,7 +239,7 @@ index fd5142418..01070fd9c 100644
      adoptable = (
          not managed
          and requested is not None
-@@ -334,6 +337,14 @@ def compare_native_mcp_connection(
+@@ -350,6 +353,14 @@ def compare_native_mcp_connection(
                          comparison = native
                  if matches_baseline and managed_fields is not None:
                      managed_fields.update(expected)
@@ -253,10 +253,10 @@ index fd5142418..01070fd9c 100644
 +                        managed_env_keys.update(baseline_codex_env_keys)
              elif native_hash is not None and isinstance(native, dict):
                  comparable = client.managed_server_config(native)
-                 matches_baseline = mcp_native_hash(comparable) == native_hash
-@@ -400,13 +411,37 @@ def compare_native_mcp_connection(
-         if matches_baseline and managed_fields is not None:
-             managed_fields.update(comparable)
+                 matches_baseline = proves_managed_fingerprint(client, comparable, native_hash)
+@@ -427,13 +438,37 @@ def compare_native_mcp_connection(
+         # An earlier release's fingerprint form: record the current one.
+         stale_receipts.add(name)
      if requested is not None:
 +        if client.target_name == "codex" and not registry_request and isinstance(native, dict):
 +            requested_env = requested.get("env")
@@ -299,10 +299,10 @@ index fd5142418..01070fd9c 100644
              return (
                  NativeMcpConnectionState.MATCHING_MANAGED
 diff --git a/src/apm_cli/integration/mcp_integrator.py b/src/apm_cli/integration/mcp_integrator.py
-index 9f9d1478c..f289281a3 100644
+index 34a74a0b32..0af2e07eec 100644
 --- a/src/apm_cli/integration/mcp_integrator.py
 +++ b/src/apm_cli/integration/mcp_integrator.py
-@@ -1494,6 +1494,7 @@ class MCPIntegrator:
+@@ -1690,6 +1690,7 @@ class MCPIntegrator:
          replace_existing: bool = False,
          installed_servers: builtins.set[str] | None = None,
          managed_fields: builtins.set[str] | None = None,
@@ -310,7 +310,7 @@ index 9f9d1478c..f289281a3 100644
          written_native_hashes: builtins.dict[str, str] | None = None,
      ) -> bool:
          """Install MCP dependencies for a specific runtime.
-@@ -1519,6 +1520,7 @@ class MCPIntegrator:
+@@ -1715,6 +1716,7 @@ class MCPIntegrator:
                          user_scope=user_scope,
                          replace_existing=replace_existing,
                          managed_fields=managed_fields,
@@ -319,10 +319,10 @@ index 9f9d1478c..f289281a3 100644
                      if result["failed"]:
                          # Name the runtime: one dependency fails once per runtime (#4288).
 diff --git a/src/apm_cli/integration/mcp_integrator_install.py b/src/apm_cli/integration/mcp_integrator_install.py
-index ae12c33ae..b32bdd0e8 100644
+index 25cd22ace8..a328226e81 100644
 --- a/src/apm_cli/integration/mcp_integrator_install.py
 +++ b/src/apm_cli/integration/mcp_integrator_install.py
-@@ -1360,6 +1360,7 @@ def _install_self_defined_deps(
+@@ -1494,6 +1494,7 @@ def _install_self_defined_deps(
                  continue
              installed_servers: set[str] = set()
              managed_fields: set[str] = set()
@@ -330,7 +330,7 @@ index ae12c33ae..b32bdd0e8 100644
              written_hashes: dict[str, str] = {}
              claim_shared_destination(
                  managed_target_servers,
-@@ -1383,6 +1384,7 @@ def _install_self_defined_deps(
+@@ -1517,6 +1518,7 @@ def _install_self_defined_deps(
                      managed=managed_target_servers is not None
                      and dep.name in managed_target_servers.get(rt, set()),
                      managed_fields=managed_fields,
@@ -338,7 +338,7 @@ index ae12c33ae..b32bdd0e8 100644
                      native_hash=(native_hashes or {}).get(rt, {}).get(dep.name),
                      declaration_changed=is_update,
                      stale_receipts=stale_receipts,
-@@ -1454,6 +1456,7 @@ def _install_self_defined_deps(
+@@ -1593,6 +1595,7 @@ def _install_self_defined_deps(
                  replace_existing=replace_existing,
                  installed_servers=installed_servers,
                  managed_fields=managed_fields,
@@ -347,7 +347,7 @@ index ae12c33ae..b32bdd0e8 100644
              ):
                  successful_runtimes.append(rt)
 diff --git a/tests/unit/install/test_architecture_invariants.py b/tests/unit/install/test_architecture_invariants.py
-index be45aad93..0b81dda05 100644
+index c5788b18d8..b4f9315aaa 100644
 --- a/tests/unit/install/test_architecture_invariants.py
 +++ b/tests/unit/install/test_architecture_invariants.py
 @@ -45,6 +45,8 @@ KNOWN_LARGE_MODULES = {
@@ -361,7 +361,7 @@ index be45aad93..0b81dda05 100644
      # Further growth from target-reconcile warning helper extraction (#2362).
 diff --git a/tests/unit/install/test_codex_local_preferences_lifecycle.py b/tests/unit/install/test_codex_local_preferences_lifecycle.py
 new file mode 100644
-index 000000000..c56e45376
+index 0000000000..c56e453763
 --- /dev/null
 +++ b/tests/unit/install/test_codex_local_preferences_lifecycle.py
 @@ -0,0 +1,326 @@
@@ -692,7 +692,7 @@ index 000000000..c56e45376
 +    assert dict(entry(path)) == installer.adapter.render_server_config(info)
 +    assert summary.native_hashes[dep.name] == mcp_native_hash(dict(entry(path)))
 diff --git a/tests/unit/test_helpers.py b/tests/unit/test_helpers.py
-index f25418390..01c00b312 100644
+index f254183903..01c00b312b 100644
 --- a/tests/unit/test_helpers.py
 +++ b/tests/unit/test_helpers.py
 @@ -198,6 +198,7 @@ class TestCoreOperations:
