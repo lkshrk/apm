@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
       contents: write
@@ -76,7 +76,7 @@ jobs:
   release:
     needs: build
     if: needs.build.outputs.release == 'true' && github.ref == 'refs/heads/lk'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
@@ -101,7 +101,7 @@ jobs:
       always() && needs.build.outputs.refreshed != 'true'
       && (needs.build.result == 'failure' || needs.release.result == 'failure')
       && (github.ref == 'refs/heads/lk' || startsWith(github.head_ref || github.ref_name, 'renovate/microsoft-apm-'))
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       issues: write
     steps:
