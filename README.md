@@ -20,11 +20,20 @@ land in `~/.claude.json` or `~/.codex/config.toml`. Upstream passes it since 0.4
 
 - A push to `lk` that changes the `Makefile` or `patches/` builds and, when every step passes, releases
   `v<APM_VERSION>+lk.<n>` with the wheel and `SHA256SUMS`. `n` restarts at 1 for each upstream version.
-- Renovate bumps `APM_VERSION` when upstream releases. Patch releases merge on their own once CI is green;
-  minor and major releases wait for review.
+- Renovate bumps `APM_VERSION` when upstream releases. Every release (patch, minor or major) merges on its
+  own once CI is green.
+- If the patches no longer apply to the new tag, CI re-applies them with a three-way merge
+  (`scripts/refresh-patches.sh`), commits the refreshed `patches/` to the Renovate PR and starts a new run.
+- `make verify` checks the wheel's behavior: no secret values written (`tests/secret-references.sh`) and
+  Codex connections keep hand-set settings while receiving manifest changes (`tests/codex-local-prefs.sh`).
+- When CI fails on a Renovate PR or a release fails, it opens (or comments on) an issue
+  "CI fails for APM v<version>".
+- dotfiles' `apm-bump` workflow opens a PR there for each new release (version, URL, sha256).
 - Wheels are reproducible (`SOURCE_DATE_EPOCH`), so a rebuild of the same commit has the same sha256.
 
 ## When a patch no longer applies
+
+Only needed when the three-way refresh reports a conflict (the issue says so).
 
 The series is authored on `lk-patches/v<version>` (upstream tag + one commit per patch):
 
