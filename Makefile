@@ -42,6 +42,7 @@ wheel:
 
 verify:
 	tests/secret-references.sh "$$(ls $(abspath $(DIST))/apm_cli-*.whl)"
+	tests/codex-local-prefs.sh "$$(ls $(abspath $(DIST))/apm_cli-*.whl)"
 
 refresh-patches:
 	rm -f patches/*.patch

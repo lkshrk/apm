@@ -6,7 +6,7 @@ on:
     paths: ["Makefile", "patches/**", "tests/**", ".github/workflows/build.yaml"]
   pull_request:
     branches: [lk]
-    paths: ["Makefile", "patches/**", "tests/**", ".github/workflows/build.yaml"]
+    paths: ["Makefile", "patches/**", "tests/**", "scripts/**", ".github/workflows/build.yaml"]
   workflow_dispatch:
 
 permissions:
@@ -16,27 +16,53 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: write
     outputs:
       version: ${{ steps.version.outputs.version }}
+      upstream: ${{ steps.version.outputs.upstream }}
       release: ${{ steps.version.outputs.release }}
+      refreshed: ${{ steps.patches.outputs.refreshed }}
     steps:
       - uses: actions/checkout@v7
         with:
           # Tags decide the next +lk.N; the previous commit decides whether this push releases.
           fetch-depth: 0
+          # The branch itself, not the merge ref, so refreshed patches can be pushed back to it.
+          ref: ${{ github.head_ref || github.ref }}
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
       - name: Version
         id: version
         run: |
           echo "version=$(make -s next-version)" >> "$GITHUB_OUTPUT"
+          echo "upstream=$(sed -n 's/^APM_VERSION = //p' Makefile)" >> "$GITHUB_OUTPUT"
           release=false
-          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch && $GITHUB_REF == refs/heads/lk ]]; then
             release=true
           elif [[ $GITHUB_EVENT_NAME == push ]] && ! git diff --quiet HEAD~1 HEAD -- Makefile patches; then
             release=true
           fi
           echo "release=$release" >> "$GITHUB_OUTPUT"
-      - run: make checkouts patches
+      - run: make checkouts
+      - name: Apply patches
+        id: patches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          if make patches; then exit 0; fi
+          [[ $BRANCH == renovate/microsoft-apm-* ]] || exit 1
+          scripts/refresh-patches.sh "$(git show origin/lk:Makefile | sed -n 's/^APM_VERSION = //p')"
+          git add -A patches
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "fix(patches): refresh for APM ${{ steps.version.outputs.upstream }}"
+          git push -q origin "HEAD:$BRANCH"
+          # Pushes made with the workflow token start no workflow; dispatch the run for the new commit.
+          gh workflow run build.yaml --ref "$BRANCH"
+          echo "refreshed=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::patches/ refreshed for the new upstream tag; CI continues in a new run on $BRANCH"
+          exit 1
       - run: make test
       - run: make wheel VERSION=${{ steps.version.outputs.version }}
       - run: make verify
@@ -65,3 +91,26 @@ jobs:
           gh release create "v$VERSION" dist/*.whl dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --prerelease --title "APM $VERSION" \
             --notes "microsoft/apm v$upstream with the patches in [patches/](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/patches). $(cat dist/SHA256SUMS)"
+
+  # A failing Renovate PR or release notifies nobody by itself: open (or update) an issue.
+  notify:
+    needs: [build, release]
+    if: >-
+      always() && needs.build.outputs.refreshed != 'true'
+      && (needs.build.result == 'failure' || needs.release.result == 'failure')
+      && (github.ref == 'refs/heads/lk' || startsWith(github.head_ref || github.ref_name, 'renovate/microsoft-apm-'))
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: "CI fails for APM v${{ needs.build.outputs.upstream }}"
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          body="Run $RUN on \`$BRANCH\` failed (build: ${{ needs.build.result }}, release: ${{ needs.release.result }}).
+          If the patches conflict, resolve them on \`lk-patches/v${{ needs.build.outputs.upstream }}\` and run \`make refresh-patches\` (see README)."
+          number=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number,title --jq ".[] | select(.title == \"$TITLE\") | .number" | head -1)
+          if [[ -n $number ]]; then gh issue comment "$number" --body "$body"; else gh issue create --title "$TITLE" --body "$body"; fi
