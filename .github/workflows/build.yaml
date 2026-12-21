@@ -40,7 +40,9 @@ jobs:
           release=false
           if [[ $GITHUB_EVENT_NAME == workflow_dispatch && $GITHUB_REF == refs/heads/lk ]]; then
             release=true
-          elif [[ $GITHUB_EVENT_NAME == push ]] && ! git diff --quiet HEAD~1 HEAD -- Makefile patches; then
+          # Only a new upstream version or changed patches ship a new wheel; other Makefile edits don't.
+          elif [[ $GITHUB_EVENT_NAME == push ]] && { ! git diff --quiet HEAD~1 HEAD -- patches ||
+            [[ $(git show HEAD~1:Makefile | sed -n 's/^APM_VERSION = //p') != $(sed -n 's/^APM_VERSION = //p' Makefile) ]]; }; then
             release=true
           fi
           echo "release=$release" >> "$GITHUB_OUTPUT"
